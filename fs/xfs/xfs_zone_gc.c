@@ -819,6 +819,47 @@ xfs_zone_gc_can_start_chunk(
 	return xfs_zone_gc_select_target(data);
 }
 
+/*
+ * Trim the current rmap record to either the shared or non-shared region
+ * accordingly to the refcount record, so don't send a chunk for I/O comprised
+ * of both shared and non-shared blocks.
+ *
+ * Return:
+ *	true if the current chunk should be treated as a shared extent
+ *	false otherwise.
+ */
+static bool
+xfs_zone_gc_trim_shared(
+	struct xfs_rmap_irec		*rm_rec,
+	struct xfs_refcount_irec	*rc_rec)
+{
+	ASSERT(rc_rec->rc_startblock >= rm_rec->rm_startblock);
+	ASSERT(rc_rec->rc_startblock <= rm_rec->rm_startblock +
+	       rm_rec->rm_blockcount);
+	ASSERT(rc_rec->rc_startblock + rc_rec->rc_blockcount <=
+	       rm_rec->rm_startblock + rm_rec->rm_blockcount);
+
+	trace_printk("Shared record found: rc_start: %u rc_len: %u rm_start: %u rm_len: %u\n",
+			rc_rec->rc_startblock, rc_rec->rc_blockcount,
+			rm_rec->rm_startblock, rm_rec->rm_blockcount);
+	if (rm_rec->rm_startblock == rc_rec->rc_startblock) {
+		rm_rec->rm_blockcount = rc_rec->rc_blockcount;
+		trace_printk("Sending shared part: rm_start: %u rm_len %u\n",
+			     rm_rec->rm_startblock, rm_rec->rm_blockcount);
+		return true;
+	}
+
+	/*
+	 * current start block is from a non-shared region, trim the length
+	 * to the end of the non-shared portion.  Next iteraction will go
+	 * through the shared portion.
+	 */
+	rm_rec->rm_blockcount = rc_rec->rc_startblock - rm_rec->rm_startblock;
+	trace_printk("Sending non-shared part: rm_start: %u rm_len %u\n",
+		     rm_rec->rm_startblock, rm_rec->rm_blockcount);
+	return false;
+}
+
 static bool
 xfs_zone_gc_start_chunk(
 	struct xfs_zone_gc_data	*data)
@@ -832,6 +873,7 @@ xfs_zone_gc_start_chunk(
 	struct bio		*bio;
 	xfs_daddr_t		daddr;
 	bool			is_seq;
+	bool			shared = 0;
 
 	if (!xfs_zone_gc_can_start_chunk(data))
 		return false;
@@ -839,6 +881,35 @@ xfs_zone_gc_start_chunk(
 	set_current_state(TASK_RUNNING);
 	if (!xfs_zone_gc_iter_irec(mp, iter, &irec, &ip))
 		return false;
+
+	/*
+	 * If we are dealing with a reflinked inode, we need to be careful with
+	 * the rmap records we found as we may have refcount records pointing to
+	 * somewhere within the found rmap
+	 */
+	if (xfs_is_reflink_inode(ip)) {
+		struct xfs_refcount_irec	*rc_rec = NULL;
+		int i;
+
+		for (i = 0; i < iter->rc_idx; i++) {
+			uint32_t start = iter->rc_recs[i].rc_startblock;
+
+			/* Does the current rmap record has a shared part? */
+			if (start >= irec.rm_startblock &&
+			    start <= irec.rm_startblock + irec.rm_blockcount) {
+
+				rc_rec = &iter->rc_recs[i];
+				break;
+			}
+		}
+
+		/*
+		 * We found a matching refcount record, trim the chunk if
+		 * needed.
+		 */
+		if (rc_rec)
+			shared =xfs_zone_gc_trim_shared(&irec, rc_rec);
+	}
 
 	if (!xfs_zone_gc_alloc_blocks(data, &irec.rm_blockcount, &daddr,
 			&is_seq)) {
@@ -863,6 +934,10 @@ xfs_zone_gc_start_chunk(
 	chunk->data = data;
 	chunk->oz = data->oz;
 	chunk->victim_rtg = iter->victim_rtg;
+
+	if (shared)
+		chunk->flags = XFS_GC_FLAG_SHARED;
+
 	atomic_inc(&rtg_group(chunk->victim_rtg)->xg_active_ref);
 	atomic_inc(&chunk->victim_rtg->rtg_gccount);
 
@@ -877,6 +952,9 @@ xfs_zone_gc_start_chunk(
 
 	WRITE_ONCE(chunk->state, XFS_GC_BIO_NEW);
 	list_add_tail(&chunk->entry, &data->reading);
+
+	trace_printk("Chunk added: ip: %llx offset: %lld len: %u\n",
+		     I_INO(ip), chunk->offset, chunk->len);
 	xfs_zone_gc_iter_advance(iter, irec.rm_blockcount);
 
 	submit_bio(bio);
