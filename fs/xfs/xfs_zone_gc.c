@@ -22,6 +22,8 @@
 #include "xfs_zone_priv.h"
 #include "xfs_zones.h"
 #include "xfs_trace.h"
+#include "xfs_refcount.h"
+#include "xfs_rtrefcount_btree.h"
 
 /*
  * Implement Garbage Collection (GC) of partially used zoned.
@@ -317,6 +319,9 @@ xfs_zone_gc_query_cb(
 	ASSERT(!xfs_is_sb_inum(cur->bc_mp, irec->rm_owner));
 	ASSERT(!(irec->rm_flags & (XFS_RMAP_ATTR_FORK | XFS_RMAP_BMBT_BLOCK)));
 
+	trace_xfs_rmap_zoned_gc(cur, irec->rm_startblock, irec->rm_blockcount,
+				irec->rm_owner, irec->rm_offset, irec->rm_flags);
+
 	iter->recs[iter->rec_count] = *irec;
 	if (++iter->rec_count == XFS_ZONE_GC_RECS) {
 		iter->next_startblock =
@@ -369,6 +374,79 @@ xfs_zone_gc_query_rmap(
 }
 
 static int
+xfs_zone_gc_query_ref_cb(
+	struct xfs_btree_cur		*cur,
+	const struct xfs_refcount_irec	*irec,
+	void				*priv)
+{
+	struct xfs_zone_gc_iter		*iter = priv;
+
+	trace_xfs_zoned_shared_extent(cur, (struct xfs_refcount_irec *)irec);
+
+	/*
+	 * Ensure we only collect records that are shared and not
+	 * include records with refcount == 1
+	 *
+	 * We will use the refcount count to decide how we will process each
+	 * extent.
+	 *
+	 * The first rmap extent we find in the refcount list, we will write
+	 * normally and bump down the refcount counter.  The remaining rmaps
+	 * matching an entry in the refcount array, we will process through a
+	 * shared path which should do nothing but bump the refcount of the
+	 * already written extent.
+	 */
+	if (irec->rc_refcount > 1)
+		iter->rc_recs[iter->rc_count++] = *irec;
+
+	/*
+	 * We can't have more shared records than rmap records.
+	 * In the worst case we'll have the same amount.
+	 */
+	if (iter->rc_count == XFS_ZONE_GC_RECS)
+		return 1;
+
+	return 0;
+}
+
+static int
+xfs_zone_gc_query_refcount(
+	struct xfs_mount		*mp,
+	struct xfs_zone_gc_iter		*iter)
+{
+	struct xfs_refcount_irec	refi_low = {};
+	struct xfs_refcount_irec	refi_high;
+	struct xfs_btree_cur		*refc_cur;
+	struct xfs_trans		*tp;
+	struct xfs_rtgroup		*rtg = iter->victim_rtg;
+
+	refi_low.rc_startblock = 0;
+	refi_high.rc_startblock = -1U;
+	refi_low.rc_domain = refi_high.rc_domain = XFS_REFC_DOMAIN_SHARED;
+
+	tp = xfs_trans_alloc_empty(rtg_group(rtg)->xg_mount);
+	xfs_rtgroup_lock(rtg, XFS_RTGLOCK_REFCOUNT);
+
+	refc_cur = xfs_rtrefcountbt_init_cursor(tp, rtg);
+	xfs_refcount_query_range(refc_cur, &refi_low, &refi_high,
+				 xfs_zone_gc_query_ref_cb, iter);
+
+	xfs_rtgroup_unlock(rtg, XFS_RTGLOCK_REFCOUNT);
+	xfs_btree_del_cursor(refc_cur, 0);
+	xfs_trans_cancel(tp);
+
+	/*
+	 * Set the rc_idx to the maximum entries we found.  It will be used
+	 * to limit the range we'll search within the refcount array.
+	 *
+	 * While rc_count will be decreased for each entry we remove from the
+	 * array.
+	 */
+	iter->rc_idx = iter->rc_count;
+	return 0;
+}
+
+static int
 xfs_zone_gc_query(
 	struct xfs_mount	*mp,
 	struct xfs_zone_gc_iter	*iter)
@@ -386,7 +464,10 @@ xfs_zone_gc_query(
 	iter->rc_count = 0;
 
 	error = xfs_zone_gc_query_rmap(mp, iter);
+	if (error < 0)
+		return error;
 
+	error = xfs_zone_gc_query_refcount(mp, iter);
 	if (error < 0)
 		return error;
 
