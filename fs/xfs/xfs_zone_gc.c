@@ -59,6 +59,12 @@
 static_assert(XFS_GC_NR_BUFS < BIO_MAX_VECS);
 
 /*
+ * Flags for xfs_gc_bio
+ */
+
+#define XFS_GC_FLAG_SHARED	(1 << 0)	/* Chunk extent is reflinked */
+
+/*
  * Chunk that is read and written for each GC operation.
  *
  * Note that for writes to actual zoned devices, the chunk can be split when
@@ -81,6 +87,8 @@ struct xfs_gc_bio {
 		XFS_GC_BIO_NEW,
 		XFS_GC_BIO_DONE,
 	} state;
+
+	uint32_t flags;
 
 	/*
 	 * Pointer to the inode and byte range in the inode that this
@@ -117,8 +125,11 @@ struct xfs_zone_gc_iter {
 	struct xfs_rtgroup		*victim_rtg;
 	unsigned int			rec_count;
 	unsigned int			rec_idx;
+	unsigned int			rc_count;
+	unsigned int			rc_idx;
 	xfs_agblock_t			next_startblock;
 	struct xfs_rmap_irec		*recs;
+	struct xfs_refcount_irec	*rc_recs;
 };
 
 /*
@@ -222,9 +233,13 @@ xfs_zone_gc_data_alloc(
 	if (!data->iter.recs)
 		goto out_free_data;
 
+	data->iter.rc_recs = kzalloc_objs(*data->iter.rc_recs, XFS_ZONE_GC_RECS);
+	if (!data->iter.rc_recs)
+		goto out_free_recs;
+
 	if (bioset_init(&data->bio_set, 16, offsetof(struct xfs_gc_bio, bio),
 			BIOSET_NEED_BVECS))
-		goto out_free_recs;
+		goto out_free_rc_recs;
 	if (bioset_init(&data->split_bio_set, 16,
 			offsetof(struct xfs_gc_bio, bio), 0))
 		goto out_exit_bio_set;
@@ -248,6 +263,8 @@ out_free_scratch:
 	bioset_exit(&data->split_bio_set);
 out_exit_bio_set:
 	bioset_exit(&data->bio_set);
+out_free_rc_recs:
+	kfree(data->iter.rc_recs);
 out_free_recs:
 	kfree(data->iter.recs);
 out_free_data:
@@ -266,6 +283,7 @@ xfs_zone_gc_data_free(
 	bioset_exit(&data->split_bio_set);
 	bioset_exit(&data->bio_set);
 	kfree(data->iter.recs);
+	kfree(data->iter.rc_recs);
 	kfree(data);
 }
 
@@ -278,6 +296,8 @@ xfs_zone_gc_iter_init(
 	iter->next_startblock = 0;
 	iter->rec_count = 0;
 	iter->rec_idx = 0;
+	iter->rc_count = 0;
+	iter->rc_idx = 0;
 	iter->victim_rtg = victim_rtg;
 	atomic_inc(&victim_rtg->rtg_gccount);
 }
@@ -342,6 +362,8 @@ xfs_zone_gc_query(
 
 	iter->rec_idx = 0;
 	iter->rec_count = 0;
+	iter->rc_idx = 0;
+	iter->rc_count = 0;
 
 	tp = xfs_trans_alloc_empty(mp);
 	xfs_rtgroup_lock(rtg, XFS_RTGLOCK_RMAP);
