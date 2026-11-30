@@ -342,28 +342,19 @@ xfs_zone_gc_rmap_rec_cmp(
 }
 
 static int
-xfs_zone_gc_query(
+xfs_zone_gc_query_rmap(
 	struct xfs_mount	*mp,
 	struct xfs_zone_gc_iter	*iter)
 {
-	struct xfs_rtgroup	*rtg = iter->victim_rtg;
 	struct xfs_rmap_irec	ri_low = { };
 	struct xfs_rmap_irec	ri_high;
 	struct xfs_btree_cur	*cur;
 	struct xfs_trans	*tp;
+	struct xfs_rtgroup	*rtg = iter->victim_rtg;
 	int			error;
-
-	ASSERT(iter->next_startblock <= rtg_blocks(rtg));
-	if (iter->next_startblock == rtg_blocks(rtg))
-		goto done;
 
 	ri_low.rm_startblock = iter->next_startblock;
 	memset(&ri_high, 0xFF, sizeof(ri_high));
-
-	iter->rec_idx = 0;
-	iter->rec_count = 0;
-	iter->rc_idx = 0;
-	iter->rc_count = 0;
 
 	tp = xfs_trans_alloc_empty(mp);
 	xfs_rtgroup_lock(rtg, XFS_RTGLOCK_RMAP);
@@ -373,6 +364,28 @@ xfs_zone_gc_query(
 	xfs_rtgroup_unlock(rtg, XFS_RTGLOCK_RMAP);
 	xfs_btree_del_cursor(cur, error < 0 ? error : 0);
 	xfs_trans_cancel(tp);
+
+	return error;
+}
+
+static int
+xfs_zone_gc_query(
+	struct xfs_mount	*mp,
+	struct xfs_zone_gc_iter	*iter)
+{
+	struct xfs_rtgroup	*rtg = iter->victim_rtg;
+	int			error;
+
+	ASSERT(iter->next_startblock <= rtg_blocks(rtg));
+	if (iter->next_startblock == rtg_blocks(rtg))
+		goto done;
+
+	iter->rec_idx = 0;
+	iter->rec_count = 0;
+	iter->rc_idx = 0;
+	iter->rc_count = 0;
+
+	error = xfs_zone_gc_query_rmap(mp, iter);
 
 	if (error < 0)
 		return error;
