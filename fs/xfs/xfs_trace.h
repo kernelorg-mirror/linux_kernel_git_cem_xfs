@@ -107,6 +107,7 @@ struct xfs_open_zone;
 struct xfs_healthmon_event;
 struct xfs_healthmon;
 struct fserror_event;
+struct xfs_gc_bio;
 
 #define XFS_ATTR_FILTER_FLAGS \
 	{ XFS_ATTR_ROOT,	"ROOT" }, \
@@ -507,6 +508,37 @@ TRACE_EVENT(xfs_zones_mount,
 		__entry->blocks,
 		__entry->max_open_zones)
 );
+
+DECLARE_EVENT_CLASS(xfs_zone_gc_chunk_class,
+	TP_PROTO(struct xfs_gc_bio *chunk),
+	TP_ARGS(chunk),
+	TP_STRUCT__entry(
+		__field(xfs_ino_t, ino)
+		__field(loff_t, offset)
+		__field(unsigned int, length)
+		__field(xfs_fsblock_t, old_startblock)
+		__field(xfs_daddr_t, new_daddr)
+		__field(uint32_t, rgno)
+	),
+	TP_fast_assign(
+		__entry->ino = I_INO(chunk->ip);
+		__entry->offset = chunk->offset;
+		__entry->length = chunk->len;
+		__entry->old_startblock = chunk->old_startblock;
+		__entry->new_daddr = chunk->new_daddr;
+		__entry->rgno = rtg_rgno(chunk->victim_rtg);
+	),
+	TP_printk("ip: %llx off: %llu len: %u oldb: %llu daddr: %lld, rtg: %u",
+		  __entry->ino, __entry->offset, __entry->length,
+		  __entry->old_startblock, __entry->new_daddr, __entry->rgno)
+);
+
+#define DEFINE_ZONE_CHUNK_EVENT(name)				\
+DEFINE_EVENT(xfs_zone_gc_chunk_class, name,			\
+	TP_PROTO(struct xfs_gc_bio *chunk),			\
+	TP_ARGS(chunk))
+DEFINE_ZONE_CHUNK_EVENT(xfs_zone_gc_start_chunk);
+
 #endif /* CONFIG_XFS_RT */
 
 TRACE_EVENT(xfs_inodegc_worker,

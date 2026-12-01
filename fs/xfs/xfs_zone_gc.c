@@ -901,6 +901,7 @@ xfs_zone_gc_start_chunk(
 
 	trace_printk("Chunk added: ip: %llx offset: %lld len: %u\n",
 		     I_INO(ip), chunk->offset, chunk->len);
+	trace_xfs_zone_gc_start_chunk(chunk);
 	xfs_zone_gc_iter_advance(iter, irec.rm_blockcount);
 
 	submit_bio(bio);
